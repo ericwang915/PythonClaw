@@ -41,11 +41,14 @@ def start_daemon(
     and writes its PID to ``~/.pythonclaw/pythonclaw.pid``.
     """
     pid = read_pid()
-    if pid and _is_alive(pid):
-        port = _read_meta().get("port", 7788)
-        print(f"[PythonClaw] Already running (PID {pid}).")
-        print(f"[PythonClaw] Dashboard: http://localhost:{port}")
-        return
+    if pid:
+        if _is_alive(pid):
+            port = _read_meta().get("port", 7788)
+            print(f"[PythonClaw] Already running (PID {pid}).")
+            print(f"[PythonClaw] Dashboard: http://localhost:{port}")
+            return
+        print(f"[PythonClaw] Stale PID file (process {pid} not running). Cleaning up.")
+        _cleanup_pid()
 
     _ensure_dir()
 
@@ -113,7 +116,7 @@ def stop_daemon() -> None:
     print(f"[PythonClaw] Stopping daemon (PID {pid})...", end=" ", flush=True)
     try:
         os.kill(pid, signal.SIGTERM)
-    except ProcessLookupError:
+    except OSError:
         print("already stopped.")
         _cleanup_pid()
         return
@@ -127,8 +130,9 @@ def stop_daemon() -> None:
     if _is_alive(pid):
         print("forcing...", end=" ", flush=True)
         try:
-            os.kill(pid, signal.SIGKILL)
-        except ProcessLookupError:
+            # Windows has no SIGKILL; os.kill() there terminates on any signal.
+            os.kill(pid, getattr(signal, "SIGKILL", signal.SIGTERM))
+        except OSError:
             pass
         time.sleep(0.5)
 
@@ -217,8 +221,59 @@ def _read_meta() -> dict:
 
 
 def _is_alive(pid: int) -> bool:
+    """Return True if a process with *pid* is currently running.
+
+    Never raises: any failure to probe the process is reported as "not
+    alive" so a stale PID file can't crash ``start``/``status`` (issue #14).
+    """
+    if pid <= 0:
+        return False
+    if sys.platform == "win32":
+        return _is_alive_windows(pid)
     try:
         os.kill(pid, 0)
         return True
-    except (ProcessLookupError, PermissionError):
+    except OSError:
+        # ProcessLookupError: gone.  PermissionError: not ours.  Anything
+        # else in the OSError family (EINVAL, ESRCH variants, ...): treat as
+        # not running rather than propagating.
+        return False
+
+
+def _is_alive_windows(pid: int) -> bool:
+    """Non-destructive liveness probe for Windows.
+
+    ``os.kill(pid, 0)`` is not a probe on Windows: any signal other than
+    CTRL_C_EVENT/CTRL_BREAK_EVENT is forwarded to ``TerminateProcess`` (so it
+    would kill a running daemon), and a missing/foreign PID surfaces as a
+    plain ``OSError`` with a WinError code rather than ProcessLookupError.
+    Open the process with query-only rights and ask for its exit code instead.
+    """
+    import ctypes
+
+    PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+    STILL_ACTIVE = 259
+
+    try:
+        kernel32 = ctypes.WinDLL("kernel32")
+        kernel32.OpenProcess.restype = ctypes.c_void_p
+        kernel32.OpenProcess.argtypes = (ctypes.c_uint32, ctypes.c_int, ctypes.c_uint32)
+        kernel32.GetExitCodeProcess.restype = ctypes.c_int
+        kernel32.GetExitCodeProcess.argtypes = (ctypes.c_void_p, ctypes.POINTER(ctypes.c_uint32))
+        kernel32.CloseHandle.restype = ctypes.c_int
+        kernel32.CloseHandle.argtypes = (ctypes.c_void_p,)
+
+        handle = kernel32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid)
+        if not handle:
+            # ERROR_INVALID_PARAMETER (no such PID), ERROR_ACCESS_DENIED
+            # (someone else's process), or anything else: not our daemon.
+            return False
+        try:
+            exit_code = ctypes.c_uint32()
+            if not kernel32.GetExitCodeProcess(handle, ctypes.byref(exit_code)):
+                return False
+            return exit_code.value == STILL_ACTIVE
+        finally:
+            kernel32.CloseHandle(handle)
+    except (OSError, AttributeError):
         return False
