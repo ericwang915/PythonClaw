@@ -14,6 +14,8 @@ import json
 import logging
 import os
 import time
+from collections.abc import Awaitable, Callable
+from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any
 
@@ -52,7 +54,12 @@ def _get_chat_lock() -> asyncio.Lock:
     return _chat_lock
 
 
-def create_app(provider: LLMProvider | None, *, build_provider_fn=None) -> FastAPI:
+def create_app(
+    provider: LLMProvider | None,
+    *,
+    build_provider_fn=None,
+    on_startup: Callable[[FastAPI], Awaitable[None]] | None = None,
+) -> FastAPI:
     """Build and return the FastAPI app.
 
     Parameters
@@ -60,6 +67,10 @@ def create_app(provider: LLMProvider | None, *, build_provider_fn=None) -> FastA
     provider          : LLM provider (may be None if not yet configured)
     build_provider_fn : callable that rebuilds the provider from config
                         (used after config save to hot-reload the provider)
+    on_startup        : optional coroutine function awaited once the server
+                        starts (receives the app).  Registered through the
+                        lifespan API because the ``on_event`` shortcut is
+                        deprecated in FastAPI and gone from Starlette >= 1.0.
     """
     global _provider, _store, _start_time, _build_provider_fn, _fastapi_app
     _provider = provider
@@ -67,7 +78,13 @@ def create_app(provider: LLMProvider | None, *, build_provider_fn=None) -> FastA
     _start_time = time.time()
     _build_provider_fn = build_provider_fn
 
-    app = FastAPI(title="PythonClaw Dashboard", docs_url=None, redoc_url=None)
+    @asynccontextmanager
+    async def _lifespan(app: FastAPI):
+        if on_startup is not None:
+            await on_startup(app)
+        yield
+
+    app = FastAPI(title="PythonClaw Dashboard", docs_url=None, redoc_url=None, lifespan=_lifespan)
     _fastapi_app = app
 
     app.mount("/static", StaticFiles(directory=str(STATIC_DIR)), name="static")
@@ -98,7 +115,9 @@ def create_app(provider: LLMProvider | None, *, build_provider_fn=None) -> FastA
     app.add_api_route("/api/channels/restart", _api_channels_restart, methods=["POST"])
     app.add_api_route("/api/files/clear", _api_clear_files, methods=["POST"])
     app.add_api_route("/api/files", _api_list_files, methods=["GET"])
-    app.add_websocket_route("/ws/chat", _ws_chat)
+    # FastAPI's own method; the Starlette ``add_websocket_route`` shortcut was
+    # removed in Starlette 1.0, which FastAPI >= 0.133 resolves to, see issue #13.
+    app.add_api_websocket_route("/ws/chat", _ws_chat)
 
     return app
 
