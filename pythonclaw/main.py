@@ -207,19 +207,21 @@ def _run_foreground(args) -> None:
             "Keep web.host on 127.0.0.1 unless you know what you're doing."
         )
 
-    app = create_app(provider, build_provider_fn=_build_provider)
-
     ch_to_start = channels or _detect_configured_channels()
+    on_startup = None
     if ch_to_start:
         from .server import start_channels
         from .web import app as web_app_module
         label = "explicit" if channels else "auto-detected"
         print(f"[PythonClaw] Channels ({label}): {', '.join(ch_to_start)}")
 
-        @app.on_event("startup")
-        async def _start_channels():
+        async def _start_channels(app):
             bots = await start_channels(provider, ch_to_start, fastapi_app=app)
             web_app_module._active_bots.extend(bots)
+
+        on_startup = _start_channels
+
+    app = create_app(provider, build_provider_fn=_build_provider, on_startup=on_startup)
 
     print(f"[PythonClaw] Web dashboard: http://localhost:{port}")
     uvicorn.run(app, host=host, port=port, log_level="info")
